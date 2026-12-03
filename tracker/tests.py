@@ -6,7 +6,7 @@ from django.core.management import call_command
 from django.test import TestCase
 from django.urls import reverse
 
-from tracker.models import BankAccount
+from tracker.models import BankAccount, Expense
 
 User = get_user_model()
 
@@ -110,6 +110,132 @@ class BankAccountsPageTests(TestCase):
         content = response.content.decode().lower()
         self.assertNotIn("add account", content)
         self.assertNotIn("delete", content)
+
+
+class ExpenseTests(TestCase):
+    def setUp(self):
+        self.company = User.objects.create_user(username="acme", password="pw")
+        self.other = User.objects.create_user(username="other", password="pw")
+        self.client.force_login(self.company)
+
+    def _create(self, **overrides):
+        data = {
+            "description": "Office chairs",
+            "supplier": "Furniture Co",
+            "amount": "250.00",
+            "date": "2026-12-01",
+        }
+        data.update(overrides)
+        return self.client.post(reverse("expense-create"), data)
+
+    def test_create_expense_appears_under_pending_approval_with_outstanding(self):
+        response = self._create()
+        self.assertRedirects(response, reverse("expenses"))
+        expense = Expense.objects.get(owner=self.company)
+        self.assertEqual(expense.amount, Decimal("250.00"))
+
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("Pending approval", content)
+        self.assertIn("Office chairs", content)
+        self.assertIn("Furniture Co", content)
+        # Outstanding amount equals the amount while there are no Payments.
+        self.assertIn("250.00", content)
+
+    def test_amount_zero_or_less_is_refused_with_message(self):
+        for bad in ("0", "0.00", "-5.00"):
+            response = self._create(amount=bad)
+            self.assertEqual(response.status_code, 200)
+            self.assertContains(response, "Amount must be greater than zero.")
+        self.assertEqual(Expense.objects.count(), 0)
+
+    def test_company_can_edit_own_expense(self):
+        self._create()
+        expense = Expense.objects.get(owner=self.company)
+        response = self.client.post(
+            reverse("expense-edit", args=[expense.pk]),
+            {
+                "description": "Standing desks",
+                "supplier": "Furniture Co",
+                "amount": "500.00",
+                "date": "2026-12-02",
+            },
+        )
+        self.assertRedirects(response, reverse("expenses"))
+        expense.refresh_from_db()
+        self.assertEqual(expense.description, "Standing desks")
+        self.assertEqual(expense.amount, Decimal("500.00"))
+
+    def test_company_can_delete_own_expense(self):
+        self._create()
+        expense = Expense.objects.get(owner=self.company)
+        response = self.client.post(reverse("expense-delete", args=[expense.pk]))
+        self.assertRedirects(response, reverse("expenses"))
+        self.assertFalse(Expense.objects.filter(pk=expense.pk).exists())
+
+    def test_delete_accepts_only_post(self):
+        self._create()
+        expense = Expense.objects.get(owner=self.company)
+        response = self.client.get(reverse("expense-delete", args=[expense.pk]))
+        self.assertEqual(response.status_code, 405)
+        self.assertTrue(Expense.objects.filter(pk=expense.pk).exists())
+
+    def test_main_page_shows_only_own_expenses(self):
+        self._create(description="Mine chairs")
+        Expense.objects.create(
+            owner=self.other,
+            description="Their secret desks",
+            supplier="X",
+            amount=Decimal("99.00"),
+            date="2026-12-01",
+        )
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("Mine chairs", content)
+        self.assertNotIn("Their secret desks", content)
+
+    def test_viewing_other_companys_expense_edit_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("10.00"), date="2026-12-01",
+        )
+        response = self.client.get(reverse("expense-edit", args=[other_expense.pk]))
+        self.assertEqual(response.status_code, 404)
+
+    def test_editing_other_companys_expense_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("10.00"), date="2026-12-01",
+        )
+        response = self.client.post(
+            reverse("expense-edit", args=[other_expense.pk]),
+            {"description": "Hacked", "supplier": "X", "amount": "1.00", "date": "2026-12-01"},
+        )
+        self.assertEqual(response.status_code, 404)
+        other_expense.refresh_from_db()
+        self.assertEqual(other_expense.description, "Theirs")
+
+    def test_deleting_other_companys_expense_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("10.00"), date="2026-12-01",
+        )
+        response = self.client.post(reverse("expense-delete", args=[other_expense.pk]))
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(Expense.objects.filter(pk=other_expense.pk).exists())
+
+    def test_main_page_shows_section_tabs_and_available_balance(self):
+        BankAccount.objects.create(
+            owner=self.company, name="Checking", account_number="1", balance=Decimal("40.00")
+        )
+        content = self.client.get(reverse("expenses")).content.decode()
+        for tab in ["Pending approval", "Approved", "Partially paid", "Paid", "Canceled Payments"]:
+            self.assertIn(tab, content)
+        self.assertIn("Available balance", content)
+        self.assertIn("40.00", content)
+
+    def test_anonymous_is_redirected_to_login(self):
+        self.client.logout()
+        response = self.client.get(reverse("expenses"))
+        self.assertIn(reverse("login"), response["Location"])
 
 
 class SeedCommandTests(TestCase):

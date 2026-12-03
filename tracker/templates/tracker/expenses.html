@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+
+{% block title %}Expenses{% endblock %}
+
+{% block content %}
+<h1>Expenses</h1>
+
+<p>Available balance: {{ available_balance }}</p>
+
+<p><a href="{% url 'expense-create' %}">New Expense</a></p>
+
+<nav>
+  <ul>
+    {% for name, items in sections %}
+    <li><a href="#{{ name|slugify }}">{{ name }}</a></li>
+    {% endfor %}
+  </ul>
+</nav>
+
+{% for name, items in sections %}
+<section id="{{ name|slugify }}">
+  <h2>{{ name }}</h2>
+  {% if name == "Canceled Payments" %}
+  <p>No Canceled Payments.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr>
+        <th>Description</th>
+        <th>Supplier</th>
+        <th>Amount</th>
+        <th>Date</th>
+        <th>Outstanding amount</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for expense in items %}
+      <tr>
+        <td>{{ expense.description }}</td>
+        <td>{{ expense.supplier }}</td>
+        <td>{{ expense.amount }}</td>
+        <td>{{ expense.date }}</td>
+        <td>{{ expense.outstanding_amount }}</td>
+        <td>
+          <a href="{% url 'expense-edit' expense.pk %}">Edit</a>
+          <form method="post" action="{% url 'expense-delete' expense.pk %}" style="display:inline">
+            {% csrf_token %}
+            <button type="submit">Delete</button>
+          </form>
+        </td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="6">No Expenses.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% endfor %}
+{% endblock %}

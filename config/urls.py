@@ -10,5 +10,9 @@ urlpatterns = [
     path("logout/", auth_views.LogoutView.as_view(), name="logout"),
     path("bank-accounts/", views.bank_accounts, name="bank-accounts"),
     path("bank-accounts/<int:pk>/edit/", views.bank_account_edit, name="bank-account-edit"),
+    path("expenses/", views.expenses, name="expenses"),
+    path("expenses/new/", views.expense_create, name="expense-create"),
+    path("expenses/<int:pk>/edit/", views.expense_edit, name="expense-edit"),
+    path("expenses/<int:pk>/delete/", views.expense_delete, name="expense-delete"),
     path("", views.home, name="home"),
 ]

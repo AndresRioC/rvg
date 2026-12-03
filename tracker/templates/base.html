@@ -12,6 +12,10 @@
         <button type="submit">Sign out</button>
       </form>
     </p>
+    <nav>
+      <a href="{% url 'expenses' %}">Expenses</a> |
+      <a href="{% url 'bank-accounts' %}">Bank Accounts</a>
+    </nav>
   {% endif %}
   {% block content %}{% endblock %}
 </body>
