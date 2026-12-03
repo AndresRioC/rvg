@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+
+{% block title %}Bank Accounts{% endblock %}
+
+{% block content %}
+<h1>Bank Accounts</h1>
+
+<p>Available balance: {{ available_balance }}</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Name</th>
+      <th>Account number</th>
+      <th>Balance</th>
+      <th>Edit balance</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for account in accounts %}
+    <tr>
+      <td>{{ account.name }}</td>
+      <td>{{ account.account_number }}</td>
+      <td>{{ account.balance }}</td>
+      <td>
+        <form method="post" action="{% url 'bank-account-edit' account.pk %}">
+          {% csrf_token %}
+          <input type="text" name="balance" value="{{ account.balance }}">
+          <button type="submit">Save</button>
+        </form>
+      </td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="4">No Bank Accounts.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{% block title %}rvg{% endblock %}</title>
+</head>
+<body>
+  {% if user.is_authenticated %}
+    <p>Signed in as {{ user.username }}.
+      <form method="post" action="{% url 'logout' %}" style="display:inline">
+        {% csrf_token %}
+        <button type="submit">Sign out</button>
+      </form>
+    </p>
+  {% endif %}
+  {% block content %}{% endblock %}
+</body>
+</html>
