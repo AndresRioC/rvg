@@ -11,37 +11,16 @@
 
 <nav>
   <ul>
-    {% for name, items in sections %}
-    <li><a href="#{{ name|slugify }}">{{ name }}</a></li>
+    {% for section, items in sections %}
+    <li><a href="#{{ section.value }}">{{ section.label }}</a></li>
     {% endfor %}
+    <li><a href="#canceled-payments">Canceled Payments</a></li>
   </ul>
 </nav>
 
-{% for name, items in sections %}
-<section id="{{ name|slugify }}">
-  <h2>{{ name }}</h2>
-  {% if name == "Canceled Payments" %}
-  <table>
-    <thead>
-      <tr>
-        <th>Expense</th>
-        <th>Supplier</th>
-        <th>Amount</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for payment in canceled_payments %}
-      <tr>
-        <td>{{ payment.expense.description }}</td>
-        <td>{{ payment.expense.supplier }}</td>
-        <td>{{ payment.amount }}</td>
-      </tr>
-      {% empty %}
-      <tr><td colspan="3">No Canceled Payments.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% else %}
+{% for section, items in sections %}
+<section id="{{ section.value }}">
+  <h2>{{ section.label }}</h2>
   <table>
     <thead>
       <tr>
@@ -92,7 +71,7 @@
               <button type="submit">Approve</button>
             </form>
             {% endif %}
-          {% elif not expense.is_paid %}
+          {% elif expense.can_take_payment %}
           <a href="{% url 'payment-create' expense.pk %}">Pay</a>
           {% endif %}
           {% for made in expense.made_payments %}
@@ -100,10 +79,10 @@
           {% endfor %}
         </td>
         <td>
-          {% if not expense.is_paid %}
+          {% if expense.can_change %}
           <a href="{% url 'expense-edit' expense.pk %}">Edit</a>
           {% endif %}
-          {% if not expense.has_made_payment and not expense.has_approved_payment %}
+          {% if expense.can_discard %}
           <form method="post" action="{% url 'expense-delete' expense.pk %}" style="display:inline">
             {% csrf_token %}
             <button type="submit">Delete</button>
@@ -117,7 +96,30 @@
       {% endfor %}
     </tbody>
   </table>
-  {% endif %}
 </section>
 {% endfor %}
+
+<section id="canceled-payments">
+  <h2>Canceled Payments</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Expense</th>
+        <th>Supplier</th>
+        <th>Amount</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for payment in canceled_payments %}
+      <tr>
+        <td>{{ payment.expense.description }}</td>
+        <td>{{ payment.expense.supplier }}</td>
+        <td>{{ payment.amount }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="3">No Canceled Payments.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
 {% endblock %}

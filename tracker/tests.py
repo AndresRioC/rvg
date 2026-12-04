@@ -7,7 +7,15 @@ from django.db import IntegrityError, connection, transaction
 from django.test import TestCase
 from django.urls import reverse
 
-from tracker.models import BankAccount, Expense, Payment, PaymentRefused, available_balance
+from tracker.models import (
+    BankAccount,
+    Expense,
+    ExpenseRefused,
+    Payment,
+    PaymentRefused,
+    Section,
+    available_balance,
+)
 
 User = get_user_model()
 
@@ -582,12 +590,156 @@ class ExpenseSectionPageTests(LifecycleFixture, TestCase):
         self.assertIn("shortfall", content.lower())
 
 
-class ExpenseLockPageTests(LifecycleFixture, TestCase):
-    """Expense edit and delete rules that depend on its Payments."""
+class ExpenseSectionTests(LifecycleFixture, TestCase):
+    def section(self):
+        return Expense.objects.get(pk=self.expense.pk).section()
+
+    def test_no_payment_is_pending_approval(self):
+        self.assertEqual(self.section(), Section.PENDING_APPROVAL)
+
+    def test_pending_payment_is_pending_approval(self):
+        self.pending("100.00")
+        self.assertEqual(self.section(), Section.PENDING_APPROVAL)
+
+    def test_approved_payment_is_approved(self):
+        self.approved("100.00")
+        self.assertEqual(self.section(), Section.APPROVED)
+
+    def test_part_made_is_partially_paid(self):
+        self.made("100.00")
+        self.assertEqual(self.section(), Section.PARTIALLY_PAID)
+
+    def test_approved_beats_partially_paid(self):
+        self.made("100.00")
+        self.approved("50.00")
+        self.assertEqual(self.section(), Section.APPROVED)
+
+    def test_fully_made_is_paid(self):
+        self.made("100.00")
+        self.made("150.00")
+        self.assertEqual(self.section(), Section.PAID)
+
+    def test_canceled_payment_returns_to_earlier_section(self):
+        self.canceled("100.00")
+        self.assertEqual(self.section(), Section.PENDING_APPROVAL)
+        self.made("100.00")
+        self.canceled("50.00")
+        self.assertEqual(self.section(), Section.PARTIALLY_PAID)
+
+
+class ExpenseChangeTests(LifecycleFixture, TestCase):
+    def change(self, amount, description="Office chairs"):
+        self.expense.change(description, "Furniture Co", D(amount), "2026-12-01")
+
+    def test_changes_the_details(self):
+        self.change("300.00", description="Ergonomic chairs")
+        stored = Expense.objects.get(pk=self.expense.pk)
+        self.assertEqual(stored.description, "Ergonomic chairs")
+        self.assertEqual(stored.amount, D("300.00"))
+        self.assertEqual(self.expense.amount, D("300.00"))
+
+    def test_refused_on_a_paid_expense(self):
+        self.made("250.00")
+        self.assertFalse(self.expense.can_change())
+        with self.assertRaisesMessage(ExpenseRefused, "A Paid Expense can't be edited"):
+            self.change("999.00")
+
+    def test_amount_cannot_go_below_made_plus_approved(self):
+        self.made("100.00")
+        self.approved("60.00")
+        self.assertEqual(self.expense.minimum_amount(), D("160.00"))
+        with self.assertRaisesMessage(ExpenseRefused, "below the Made plus Approved amount (160.00)"):
+            self.change("159.99")
+        self.change("160.00")
+        self.assertEqual(Expense.objects.get(pk=self.expense.pk).amount, D("160.00"))
+
+    def test_amount_must_be_above_zero(self):
+        with self.assertRaisesMessage(ExpenseRefused, "greater than zero"):
+            self.change("0.00")
+
+    def test_partly_paid_expense_can_still_change(self):
+        self.made("100.00")
+        self.assertTrue(self.expense.can_change())
+
+
+class ExpenseDiscardTests(LifecycleFixture, TestCase):
+    def test_discards_an_expense_with_no_payments(self):
+        self.expense.discard()
+        self.assertFalse(Expense.objects.filter(pk=self.expense.pk).exists())
+
+    def test_discards_its_pending_payments_with_it(self):
+        payment = self.pending("100.00")
+        self.assertTrue(self.expense.can_discard())
+        self.expense.discard()
+        self.assertFalse(Payment.objects.filter(pk=payment.pk).exists())
+
+    def test_refused_with_an_approved_made_or_canceled_payment(self):
+        message = "has a Made, Approved or Canceled Payment"
+        for build in (self.approved, self.made, self.canceled):
+            expense = self.new_expense("250.00")
+            build("100.00", expense=expense)
+            self.assertFalse(expense.can_discard())
+            with self.assertRaisesMessage(ExpenseRefused, message):
+                expense.discard()
+            self.assertTrue(Expense.objects.filter(pk=expense.pk).exists())
+
+    def test_canceled_payments_are_never_erased(self):
+        canceled = self.canceled("100.00")
+        with self.assertRaises(ExpenseRefused):
+            self.expense.discard()
+        self.assertTrue(Payment.objects.filter(pk=canceled.pk, status=Payment.CANCELED).exists())
+
+    def test_stale_copy_cannot_discard_after_a_payment_is_approved(self):
+        stale = Expense.objects.get(pk=self.expense.pk)
+        self.assertTrue(stale.can_discard())
+        self.approved("100.00")
+        with self.assertRaises(ExpenseRefused):
+            stale.discard()
+
+
+class TakePaymentTests(LifecycleFixture, TestCase):
+    def test_can_take_a_payment_until_one_is_active_or_it_is_paid(self):
+        self.assertTrue(self.expense.can_take_payment())
+        payment = self.pending("250.00")
+        self.assertFalse(self.expense.can_take_payment())
+        payment.approve()
+        payment.make(self.account)
+        self.assertFalse(self.expense.can_take_payment())
+
+
+class MainPageQueryTests(LifecycleFixture, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.company)
+
+    def queries_for_page(self):
+        from django.db import connection as conn
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(conn) as captured:
+            self.client.get(reverse("expenses"))
+        return len(captured)
+
+    def test_query_count_does_not_grow_with_expenses(self):
+        self.made("100.00")
+        self.approved("50.00")
+        one = self.queries_for_page()
+        for i in range(5):
+            expense = self.new_expense("80.00", description=f"Desk {i}")
+            self.made("30.00", expense=expense)
+            self.approved("20.00", expense=expense)
+        self.assertEqual(self.queries_for_page(), one)
+
+
+class ExpenseViewTests(LifecycleFixture, TestCase):
+    """The Expense views' wiring: refusals reach the page."""
 
     def setUp(self):
         super().setUp()
         self.client.force_login(self.company)
+
+    def page(self):
+        return self.client.get(reverse("expenses")).content.decode()
 
     def edit(self, amount, description="Office chairs"):
         return self.client.post(
@@ -596,27 +748,44 @@ class ExpenseLockPageTests(LifecycleFixture, TestCase):
              "amount": amount, "date": "2026-12-01"},
         )
 
-    def test_paid_expense_cannot_be_edited(self):
+    def test_edit_page_of_a_paid_expense_redirects_with_a_message(self):
         self.made("250.00")
-        self.assertRedirects(self.edit("999.00", description="Hacked"), reverse("expenses"))
-        self.expense.refresh_from_db()
-        self.assertEqual(self.expense.description, "Office chairs")
+        response = self.client.get(reverse("expense-edit", args=[self.expense.pk]))
+        self.assertEqual(response.url, reverse("expenses"))
+        self.assertIn("A Paid Expense can&#x27;t be edited", self.page())
+        self.assertNotIn(reverse("expense-edit", args=[self.expense.pk]), self.page())
 
-    def test_expense_with_made_or_approved_payment_cannot_be_deleted(self):
-        self.approved("100.00")
-        self.client.post(reverse("expense-delete", args=[self.expense.pk]))
-        self.assertTrue(Expense.objects.filter(pk=self.expense.pk).exists())
-        self.expense.active_payment().make(self.account)
-        self.client.post(reverse("expense-delete", args=[self.expense.pk]))
-        self.assertTrue(Expense.objects.filter(pk=self.expense.pk).exists())
-
-    def test_amount_cannot_go_below_made_plus_approved(self):
+    def test_refused_edit_redisplays_the_form_with_the_error(self):
         self.made("100.00")
-        self.approved("60.00")  # floor is 160
-        self.assertEqual(self.edit("150.00").status_code, 200)
-        self.assertRedirects(self.edit("160.00"), reverse("expenses"))
-        self.expense.refresh_from_db()
-        self.assertEqual(self.expense.amount, D("160.00"))
+        self.approved("60.00")
+        response = self.edit("150.00")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("below the Made plus Approved amount (160.00)", response.content.decode())
+        self.assertIn('value="150.00"', response.content.decode())
+
+    def test_edit_saves(self):
+        self.assertRedirects(self.edit("300.00"), reverse("expenses"))
+        self.assertIn("300.00", self.page())
+
+    def test_refused_delete_shows_a_message_and_hides_the_button(self):
+        self.canceled("100.00")
+        response = self.client.post(reverse("expense-delete", args=[self.expense.pk]))
+        self.assertEqual(response.url, reverse("expenses"))
+        content = self.page()
+        self.assertIn("can&#x27;t be deleted", content)
+        self.assertNotIn(reverse("expense-delete", args=[self.expense.pk]), content)
+
+    def test_pay_page_of_a_paid_expense_redirects_with_a_message(self):
+        self.made("250.00")
+        response = self.client.get(reverse("payment-create", args=[self.expense.pk]))
+        self.assertEqual(response.url, reverse("expenses"))
+        self.assertIn("A Paid Expense can&#x27;t take a new Payment", self.page())
+
+    def test_edit_payment_page_of_a_non_pending_payment_redirects_with_a_message(self):
+        payment = self.approved("100.00")
+        response = self.client.get(reverse("payment-edit", args=[payment.pk]))
+        self.assertEqual(response.url, reverse("expenses"))
+        self.assertIn("Only a pending Payment can be edited", self.page())
 
 
 class PaymentViewTests(LifecycleFixture, TestCase):

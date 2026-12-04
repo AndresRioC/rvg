@@ -1,5 +1,3 @@
-from decimal import Decimal
-
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.shortcuts import get_object_or_404, redirect, render
@@ -9,8 +7,10 @@ from tracker.forms import BalanceForm, ExpenseForm, PaymentForm
 from tracker.models import (
     BankAccount,
     Expense,
+    ExpenseRefused,
     Payment,
     PaymentRefused,
+    Section,
     available_balance,
 )
 
@@ -22,34 +22,24 @@ def home(request):
 
 @login_required
 def expenses(request):
-    owned = Expense.objects.filter(owner=request.user).order_by("-date", "-pk")
-    # Sections apply first-wins in the order Paid, Approved, Partially paid,
-    # Pending approval.
-    paid, approved, partially, pending = [], [], [], []
+    owned = (
+        Expense.objects.filter(owner=request.user)
+        .prefetch_related("payments__bank_account")
+        .order_by("-date", "-pk")
+    )
+    grouped = {section: [] for section in Section}
     for expense in owned:
-        if expense.is_paid():
-            paid.append(expense)
-        elif expense.has_approved_payment():
-            approved.append(expense)
-        elif expense.has_made_payment():
-            partially.append(expense)
-        else:
-            pending.append(expense)
-    sections = [
-        ("Pending approval", pending),
-        ("Approved", approved),
-        ("Partially paid", partially),
-        ("Paid", paid),
-        ("Canceled Payments", []),
-    ]
-    canceled_payments = Payment.objects.filter(
-        expense__owner=request.user, status=Payment.CANCELED
-    ).order_by("-updated_at")
+        grouped[expense.section()].append(expense)
+    canceled_payments = (
+        Payment.objects.filter(expense__owner=request.user, status=Payment.CANCELED)
+        .select_related("expense")
+        .order_by("-updated_at")
+    )
     return render(
         request,
         "tracker/expenses.html",
         {
-            "sections": sections,
+            "sections": list(grouped.items()),
             "canceled_payments": canceled_payments,
             "bank_accounts": BankAccount.objects.filter(owner=request.user).order_by("name"),
             "available_balance": available_balance(request.user),
@@ -74,24 +64,18 @@ def expense_create(request):
 @login_required
 def expense_edit(request, pk):
     expense = get_object_or_404(Expense, pk=pk, owner=request.user)
-    if expense.is_paid():
-        messages.error(request, "A Paid Expense can't be edited.")
-        return redirect("expenses")
+    try:
+        expense.check_change()
+    except ExpenseRefused as refusal:
+        return _refused(request, refusal)
     if request.method == "POST":
-        form = ExpenseForm(request.POST, instance=expense)
+        form = ExpenseForm(request.POST)
         if form.is_valid():
-            # Made amounts have left a Bank Account and Approved amounts are
-            # held, so the Expense amount can't drop below their total.
-            floor = (expense.made_amount() + expense.approved_amount()).quantize(
-                Decimal("0.01")
-            )
-            if form.cleaned_data["amount"] < floor:
-                form.add_error(
-                    "amount",
-                    f"Amount can't be below the Made plus Approved amount ({floor}).",
-                )
+            try:
+                expense.change(**form.cleaned_data)
+            except ExpenseRefused as refusal:
+                form.add_error(None, str(refusal))
             else:
-                form.save()
                 return redirect("expenses")
     else:
         form = ExpenseForm(instance=expense)
@@ -102,13 +86,10 @@ def expense_edit(request, pk):
 @require_POST
 def expense_delete(request, pk):
     expense = get_object_or_404(Expense, pk=pk, owner=request.user)
-    if expense.has_approved_payment() or expense.has_made_payment():
-        messages.error(
-            request,
-            "This Expense has an Approved or Made Payment and can't be deleted.",
-        )
-        return redirect("expenses")
-    expense.delete()
+    try:
+        expense.discard()
+    except ExpenseRefused as refusal:
+        return _refused(request, refusal)
     return redirect("expenses")
 
 
@@ -120,6 +101,10 @@ def _refused(request, refusal):
 @login_required
 def payment_create(request, expense_pk):
     expense = get_object_or_404(Expense, pk=expense_pk, owner=request.user)
+    try:
+        expense.check_take_payment()
+    except PaymentRefused as refusal:
+        return _refused(request, refusal)
     if request.method == "POST":
         form = PaymentForm(request.POST)
         if form.is_valid():
@@ -140,6 +125,10 @@ def payment_create(request, expense_pk):
 @login_required
 def payment_edit(request, pk):
     payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
+    try:
+        payment.check_change_amount()
+    except PaymentRefused as refusal:
+        return _refused(request, refusal)
     if request.method == "POST":
         form = PaymentForm(request.POST)
         if form.is_valid():
