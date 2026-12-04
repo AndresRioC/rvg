@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+
+{% block title %}Overview{% endblock %}
+
+{% block content %}
+<h1>Overview</h1>
+<p>All of your data in one place, read-only.</p>
+
+<h2>Bank Accounts</h2>
+<table>
+  <thead>
+    <tr><th>Name</th><th>Account number</th><th>Balance</th></tr>
+  </thead>
+  <tbody>
+    {% for account in bank_accounts %}
+    <tr><td>{{ account.name }}</td><td>{{ account.account_number }}</td><td>{{ account.balance }}</td></tr>
+    {% empty %}
+    <tr><td colspan="3">No Bank Accounts.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+<p>Available balance: {{ available_balance }}{% if available_balance < 0 %} (shortfall){% endif %}</p>
+
+<h2>Totals per section</h2>
+<table>
+  <thead>
+    <tr><th>Section</th><th>Expenses</th><th>Amount</th><th>Outstanding amount</th></tr>
+  </thead>
+  <tbody>
+    {% for total in section_totals %}
+    <tr id="total-{{ total.section.value }}">
+      <td>{{ total.section.label }}</td><td>{{ total.count }}</td>
+      <td>{{ total.amount }}</td><td>{{ total.outstanding }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+<h2>Payments by state</h2>
+<table>
+  <thead>
+    <tr><th>State</th><th>Payments</th><th>Amount</th></tr>
+  </thead>
+  <tbody>
+    {% for total in payment_totals %}
+    <tr><td>{{ total.label }}</td><td>{{ total.count }}</td><td>{{ total.amount }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+<h2>Expenses and Payments</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Expense</th><th>Supplier</th><th>Date</th><th>Amount</th>
+      <th>Outstanding amount</th><th>Section</th><th>Payments</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for expense in expenses %}
+    <tr>
+      <td>{{ expense.description }}</td>
+      <td>{{ expense.supplier }}</td>
+      <td>{{ expense.date }}</td>
+      <td>{{ expense.amount }}</td>
+      <td>{{ expense.outstanding_amount }}</td>
+      <td>{{ expense.section.label }}</td>
+      <td>
+        {% for payment in expense.payments.all %}
+        <div>{{ payment.get_status_display }}: {{ payment.amount }}{% if payment.bank_account %} from {{ payment.bank_account.name }}{% endif %}</div>
+        {% empty %}
+        None
+        {% endfor %}
+      </td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="7">No Expenses.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endblock %}
