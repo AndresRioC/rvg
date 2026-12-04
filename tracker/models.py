@@ -57,6 +57,22 @@ class Expense(models.Model):
         """
         return self.payments.filter(status__in=Payment.OPEN_STATUSES).first()
 
+    def approved_amount(self):
+        """Total of this Expense's Approved (not yet Made) Payments.
+
+        An Expense has at most one open Payment at a time, so this is the
+        amount of its single Approved Payment, or zero when none is Approved.
+        """
+        total = self.payments.filter(status=Payment.APPROVED).aggregate(
+            total=Sum("amount")
+        )["total"]
+        total = total if total is not None else Decimal("0.00")
+        return total.quantize(Decimal("0.01"))
+
+    def has_approved_payment(self):
+        """True when an Approved Payment holds against this Expense."""
+        return self.payments.filter(status=Payment.APPROVED).exists()
+
 
 class Payment(models.Model):
     """Money the Company pays out to settle part or all of one Expense.
@@ -102,11 +118,17 @@ class Payment(models.Model):
 
 
 def available_balance(user):
-    """Total of the Company's Bank Account balances.
+    """The Company's Available balance.
 
-    Payments start reducing this in later tickets; for now it is just the
-    sum of the Company's own Bank Account balances.
+    Total of the Company's own Bank Account balances minus the Approved
+    Payments not yet Made (their amounts are held). May go negative, which
+    is shown as a shortfall. Making a Payment releases its hold in a later
+    ticket.
     """
     total = BankAccount.objects.filter(owner=user).aggregate(total=Sum("balance"))["total"]
     total = total if total is not None else Decimal("0.00")
-    return total.quantize(Decimal("0.01"))
+    held = Payment.objects.filter(
+        expense__owner=user, status=Payment.APPROVED
+    ).aggregate(total=Sum("amount"))["total"]
+    held = held if held is not None else Decimal("0.00")
+    return (total - held).quantize(Decimal("0.01"))

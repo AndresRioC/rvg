@@ -414,3 +414,204 @@ class AdminTests(TestCase):
         content = response.content.decode()
         # The inline exposes bank_accounts formset fields on the user page.
         self.assertIn("bank_accounts", content)
+
+
+class ApprovalTests(TestCase):
+    def setUp(self):
+        self.company = User.objects.create_user(username="acme", password="pw")
+        self.other = User.objects.create_user(username="other", password="pw")
+        self.client.force_login(self.company)
+        self.account = BankAccount.objects.create(
+            owner=self.company, name="Checking", account_number="1", balance=Decimal("1000.00")
+        )
+        self.expense = Expense.objects.create(
+            owner=self.company,
+            description="Office chairs",
+            supplier="Furniture Co",
+            amount=Decimal("250.00"),
+            date="2026-12-01",
+        )
+
+    def _pending(self, amount="100.00", expense=None):
+        expense = expense or self.expense
+        return Payment.objects.create(
+            expense=expense, amount=Decimal(amount), status=Payment.PENDING
+        )
+
+    def _approve(self, payment):
+        return self.client.post(reverse("payment-approve", args=[payment.pk]))
+
+    # --- Approve action basics ---------------------------------------
+    def test_approve_accepts_only_post(self):
+        payment = self._pending("100.00")
+        response = self.client.get(reverse("payment-approve", args=[payment.pk]))
+        self.assertEqual(response.status_code, 405)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.PENDING)
+
+    def test_approve_moves_pending_to_approved(self):
+        payment = self._pending("100.00")
+        response = self._approve(payment)
+        self.assertRedirects(response, reverse("expenses"))
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.APPROVED)
+
+    def test_approving_other_companys_payment_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("500.00"), date="2026-12-01",
+        )
+        payment = Payment.objects.create(
+            expense=other_expense, amount=Decimal("5.00"), status=Payment.PENDING
+        )
+        response = self._approve(payment)
+        self.assertEqual(response.status_code, 404)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.PENDING)
+
+    # --- The three checks --------------------------------------------
+    def test_refused_when_amount_not_above_zero(self):
+        payment = Payment.objects.create(
+            expense=self.expense, amount=Decimal("0.00"), status=Payment.PENDING
+        )
+        self._approve(payment)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.PENDING)
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("greater than zero", content)
+
+    def test_refused_when_amount_exceeds_outstanding(self):
+        payment = self._pending("300.00")  # expense amount is 250
+        self._approve(payment)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.PENDING)
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("Outstanding amount", content)
+
+    def test_refused_when_amount_exceeds_available_balance(self):
+        self.account.balance = Decimal("50.00")
+        self.account.save()
+        payment = self._pending("100.00")  # within outstanding (250) but over balance (50)
+        self._approve(payment)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.PENDING)
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("Available balance", content)
+
+    def test_approve_succeeds_at_exact_limits(self):
+        self.account.balance = Decimal("250.00")
+        self.account.save()
+        payment = self._pending("250.00")  # == outstanding == available balance
+        self._approve(payment)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.APPROVED)
+
+    # --- Hold on the Available balance -------------------------------
+    def test_available_balance_drops_by_approved_amount(self):
+        payment = self._pending("100.00")
+        self._approve(payment)
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("900.00", content)
+        content = self.client.get(reverse("bank-accounts")).content.decode()
+        self.assertIn("900.00", content)
+
+    def test_two_approvals_cannot_both_count_on_same_money(self):
+        self.account.balance = Decimal("150.00")
+        self.account.save()
+        e2 = Expense.objects.create(
+            owner=self.company, description="Desks", supplier="F",
+            amount=Decimal("200.00"), date="2026-12-01",
+        )
+        p1 = self._pending("100.00")
+        p2 = self._pending("100.00", expense=e2)
+        self._approve(p1)
+        self._approve(p2)  # only 50 left after first hold
+        p1.refresh_from_db()
+        p2.refresh_from_db()
+        self.assertEqual(p1.status, Payment.APPROVED)
+        self.assertEqual(p2.status, Payment.PENDING)
+
+    # --- Sections -----------------------------------------------------
+    def test_expense_with_approved_payment_appears_under_approved(self):
+        payment = self._pending("100.00")
+        self._approve(payment)
+        content = self.client.get(reverse("expenses")).content.decode()
+        approved_index = content.find('id="approved"')
+        pending_index = content.find('id="pending-approval"')
+        office_index = content.find("Office chairs")
+        self.assertNotEqual(approved_index, -1)
+        self.assertLess(approved_index, office_index)
+        self.assertLess(pending_index, approved_index)
+
+    # --- Locking the Approved Payment --------------------------------
+    def test_editing_approved_payment_is_refused(self):
+        payment = self._pending("100.00")
+        self._approve(payment)
+        response = self.client.post(
+            reverse("payment-edit", args=[payment.pk]), {"amount": "175.00"}
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.amount, Decimal("100.00"))
+        self.assertNotEqual(response.status_code, 200)
+
+    def test_deleting_approved_payment_is_refused(self):
+        payment = self._pending("100.00")
+        self._approve(payment)
+        self.client.post(reverse("payment-delete", args=[payment.pk]))
+        self.assertTrue(Payment.objects.filter(pk=payment.pk).exists())
+
+    # --- Locking the Expense -----------------------------------------
+    def test_deleting_expense_with_approved_payment_is_refused(self):
+        payment = self._pending("100.00")
+        self._approve(payment)
+        self.client.post(reverse("expense-delete", args=[self.expense.pk]))
+        self.assertTrue(Expense.objects.filter(pk=self.expense.pk).exists())
+
+    def test_cannot_edit_expense_amount_below_approved_amount(self):
+        payment = self._pending("100.00")
+        self._approve(payment)
+        response = self.client.post(
+            reverse("expense-edit", args=[self.expense.pk]),
+            {"description": "Office chairs", "supplier": "Furniture Co",
+             "amount": "50.00", "date": "2026-12-01"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.expense.refresh_from_db()
+        self.assertEqual(self.expense.amount, Decimal("250.00"))
+
+    def test_can_edit_expense_amount_at_or_above_approved_amount(self):
+        payment = self._pending("100.00")
+        self._approve(payment)
+        response = self.client.post(
+            reverse("expense-edit", args=[self.expense.pk]),
+            {"description": "Office chairs", "supplier": "Furniture Co",
+             "amount": "120.00", "date": "2026-12-01"},
+        )
+        self.assertRedirects(response, reverse("expenses"))
+        self.expense.refresh_from_db()
+        self.assertEqual(self.expense.amount, Decimal("120.00"))
+
+    # --- Shortfall ----------------------------------------------------
+    def test_lowering_balance_into_shortfall_is_allowed_and_shown(self):
+        payment = self._pending("100.00")
+        self._approve(payment)  # holds 100, available now 900
+        self.client.post(
+            reverse("bank-account-edit", args=[self.account.pk]), {"balance": "40.00"}
+        )
+        content = self.client.get(reverse("bank-accounts")).content.decode()
+        self.assertIn("-60.00", content)
+        self.assertIn("shortfall", content.lower())
+
+    def test_approval_refused_while_in_shortfall(self):
+        p1 = self._pending("100.00")
+        self._approve(p1)
+        self.account.balance = Decimal("40.00")
+        self.account.save()  # available now -60
+        e2 = Expense.objects.create(
+            owner=self.company, description="Desks", supplier="F",
+            amount=Decimal("200.00"), date="2026-12-01",
+        )
+        p2 = self._pending("10.00", expense=e2)
+        self._approve(p2)
+        p2.refresh_from_db()
+        self.assertEqual(p2.status, Payment.PENDING)

@@ -5,7 +5,7 @@
 {% block content %}
 <h1>Expenses</h1>
 
-<p>Available balance: {{ available_balance }}</p>
+<p>Available balance: {{ available_balance }}{% if available_balance < 0 %} (shortfall){% endif %}</p>
 
 <p><a href="{% url 'expense-create' %}">New Expense</a></p>
 
@@ -46,22 +46,32 @@
         <td>{{ expense.outstanding_amount }}</td>
         <td>
           {% if payment %}
-          Pending Payment: {{ payment.amount }}
-          <a href="{% url 'payment-edit' payment.pk %}">Edit Payment</a>
-          <form method="post" action="{% url 'payment-delete' payment.pk %}" style="display:inline">
-            {% csrf_token %}
-            <button type="submit">Delete Payment</button>
-          </form>
+            {% if payment.status == "approved" %}
+            Approved Payment: {{ payment.amount }}
+            {% else %}
+            Pending Payment: {{ payment.amount }}
+            <a href="{% url 'payment-edit' payment.pk %}">Edit Payment</a>
+            <form method="post" action="{% url 'payment-delete' payment.pk %}" style="display:inline">
+              {% csrf_token %}
+              <button type="submit">Delete Payment</button>
+            </form>
+            <form method="post" action="{% url 'payment-approve' payment.pk %}" style="display:inline">
+              {% csrf_token %}
+              <button type="submit">Approve</button>
+            </form>
+            {% endif %}
           {% else %}
           <a href="{% url 'payment-create' expense.pk %}">Pay</a>
           {% endif %}
         </td>
         <td>
           <a href="{% url 'expense-edit' expense.pk %}">Edit</a>
+          {% if not payment or payment.status != "approved" %}
           <form method="post" action="{% url 'expense-delete' expense.pk %}" style="display:inline">
             {% csrf_token %}
             <button type="submit">Delete</button>
           </form>
+          {% endif %}
         </td>
       </tr>
       {% endwith %}
