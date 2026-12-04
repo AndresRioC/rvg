@@ -121,11 +121,12 @@ class SeedCommandTests(TestCase):
 
     def test_seed_is_idempotent(self):
         call_command("seed", stdout=StringIO())
+        count_after_first = User.objects.get(username="demo").bank_accounts.count()
         call_command("seed", stdout=StringIO())
         self.assertEqual(User.objects.filter(username="demo").count(), 1)
         demo = User.objects.get(username="demo")
-        # Running twice must not duplicate the filler accounts.
-        self.assertEqual(demo.bank_accounts.count(), demo.bank_accounts.count())
+        # Running twice must not duplicate the demo Company or its filler accounts.
+        self.assertEqual(demo.bank_accounts.count(), count_after_first)
         self.assertLessEqual(demo.bank_accounts.count(), 3)
         self.assertGreaterEqual(demo.bank_accounts.count(), 2)
 
