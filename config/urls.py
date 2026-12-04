@@ -20,5 +20,6 @@ urlpatterns = [
     path("payments/<int:pk>/make/", views.payment_make, name="payment-make"),
     path("payments/<int:pk>/cancel/", views.payment_cancel, name="payment-cancel"),
     path("payments/<int:pk>/delete/", views.payment_delete, name="payment-delete"),
+    path("overview/", views.overview, name="overview"),
     path("", views.home, name="home"),
 ]

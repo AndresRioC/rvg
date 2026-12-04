@@ -1,7 +1,9 @@
+from decimal import Decimal
+
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 
 from tracker.forms import BalanceForm, ExpenseForm, PaymentForm
 from tracker.models import (
@@ -223,3 +225,50 @@ def bank_account_edit(request, pk):
         "tracker/bank_account_edit.html",
         {"form": form, "account": account},
     )
+
+
+@login_required
+@require_GET
+def overview(request):
+    """The signed-in Company's data on one read-only page, with totals per section."""
+    expenses = list(
+        Expense.objects.filter(owner=request.user)
+        .prefetch_related("payments__bank_account")
+        .order_by("-date", "-pk")
+    )
+    by_section = {section: [] for section in Section}
+    for expense in expenses:
+        by_section[expense.section()].append(expense)
+    section_totals = [
+        {
+            "section": section,
+            "count": len(items),
+            "amount": _sum(e.amount for e in items),
+            "outstanding": _sum(e.outstanding_amount() for e in items),
+        }
+        for section, items in by_section.items()
+    ]
+    payments = [p for e in expenses for p in e.payments.all()]
+    payment_totals = [
+        {
+            "label": label,
+            "count": sum(1 for p in payments if p.status == status),
+            "amount": _sum(p.amount for p in payments if p.status == status),
+        }
+        for status, label in Payment.STATUS_CHOICES
+    ]
+    return render(
+        request,
+        "tracker/overview.html",
+        {
+            "bank_accounts": BankAccount.objects.filter(owner=request.user).order_by("name"),
+            "available_balance": available_balance(request.user),
+            "section_totals": section_totals,
+            "payment_totals": payment_totals,
+            "expenses": expenses,
+        },
+    )
+
+
+def _sum(amounts):
+    return sum(amounts, Decimal("0.00"))

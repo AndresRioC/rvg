@@ -936,3 +936,65 @@ class PaymentAdminTests(LifecycleFixture, TestCase):
         self.assertEqual(
             self.client.get(f"/admin/tracker/payment/{payment.pk}/delete/").status_code, 403
         )
+
+
+class OverviewTests(LifecycleFixture, TestCase):
+    """The read-only page showing the signed-in Company's own data."""
+
+    def setUp(self):
+        super().setUp()
+        theirs = self.new_expense("500.00", owner=self.other, description="Their desks")
+        BankAccount.objects.create(owner=self.other, name="Their bank", account_number="8", balance=D("700.00"))
+        self.canceled("30.00", expense=theirs)
+        self.made("100.00")
+        self.approved("50.00")
+        self.new_expense("40.00", description="Printer paper")
+        self.client.force_login(self.company)
+
+    def page(self):
+        return self.client.get(reverse("overview")).content.decode()
+
+    def row(self, content, row_id):
+        start = content.index(f'id="{row_id}"')
+        return content[start:content.index("</tr>", start)]
+
+    def test_anonymous_is_sent_to_login(self):
+        self.client.logout()
+        response = self.client.get(reverse("overview"))
+        self.assertRedirects(response, f"{reverse('login')}?next={reverse('overview')}")
+
+    def test_shows_own_bank_accounts_expenses_and_payments(self):
+        content = self.page()
+        for text in (
+            "Checking", "Office chairs", "Printer paper",
+            "Made: 100.00 from Checking", "Approved: 50.00", "Available balance: 850.00",
+        ):
+            self.assertIn(text, content)
+
+    def test_never_shows_another_companys_data(self):
+        content = self.page()
+        for text in ("Their desks", "Their bank", "700.00", "30.00"):
+            self.assertNotIn(text, content)
+
+    def test_totals_per_section(self):
+        content = self.page()
+        approved = self.row(content, "total-approved")
+        self.assertIn("<td>1</td>", approved)
+        self.assertIn("250.00", approved)
+        self.assertIn("150.00", approved)
+        pending = self.row(content, "total-pending-approval")
+        self.assertIn("<td>1</td>", pending)
+        self.assertIn("40.00", pending)
+        self.assertIn("<td>0</td>", self.row(content, "total-paid"))
+
+    def test_payments_by_state_count_only_own(self):
+        content = self.page()
+        self.assertIn("<tr><td>Made</td><td>1</td><td>100.00</td></tr>", content)
+        self.assertIn("<tr><td>Approved</td><td>1</td><td>50.00</td></tr>", content)
+        self.assertIn("<tr><td>Canceled</td><td>0</td><td>0.00</td></tr>", content)
+
+    def test_menu_links_to_it(self):
+        self.assertIn(reverse("overview"), self.client.get(reverse("expenses")).content.decode())
+
+    def test_only_get_is_allowed(self):
+        self.assertEqual(self.client.post(reverse("overview")).status_code, 405)
