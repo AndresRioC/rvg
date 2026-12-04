@@ -385,6 +385,212 @@ class PaymentTests(TestCase):
         self.assertEqual(Payment.objects.count(), 0)
 
 
+class MakePaymentTests(TestCase):
+    def setUp(self):
+        self.company = User.objects.create_user(username="acme", password="pw")
+        self.other = User.objects.create_user(username="other", password="pw")
+        self.client.force_login(self.company)
+        self.account = BankAccount.objects.create(
+            owner=self.company, name="Checking", account_number="1", balance=Decimal("1000.00")
+        )
+        self.expense = Expense.objects.create(
+            owner=self.company,
+            description="Office chairs",
+            supplier="Furniture Co",
+            amount=Decimal("250.00"),
+            date="2026-12-01",
+        )
+
+    def _approved(self, amount="100.00", expense=None):
+        expense = expense or self.expense
+        return Payment.objects.create(
+            expense=expense, amount=Decimal(amount), status=Payment.APPROVED
+        )
+
+    def _make(self, payment, account=None):
+        account = account or self.account
+        return self.client.post(
+            reverse("payment-make", args=[payment.pk]),
+            {"bank_account": account.pk},
+        )
+
+    # --- Make action basics ------------------------------------------
+    def test_make_accepts_only_post(self):
+        payment = self._approved("100.00")
+        response = self.client.get(reverse("payment-make", args=[payment.pk]))
+        self.assertEqual(response.status_code, 405)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.APPROVED)
+
+    def test_make_only_applies_to_approved_payment(self):
+        payment = Payment.objects.create(
+            expense=self.expense, amount=Decimal("100.00"), status=Payment.PENDING
+        )
+        self._make(payment)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.PENDING)
+        self.assertIsNone(payment.bank_account)
+
+    def test_make_requires_own_bank_account(self):
+        other_account = BankAccount.objects.create(
+            owner=self.other, name="Theirs", account_number="9", balance=Decimal("9999.00")
+        )
+        payment = self._approved("100.00")
+        response = self._make(payment, account=other_account)
+        self.assertEqual(response.status_code, 404)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.APPROVED)
+        other_account.refresh_from_db()
+        self.assertEqual(other_account.balance, Decimal("9999.00"))
+
+    def test_make_refused_when_balance_below_amount(self):
+        self.account.balance = Decimal("50.00")
+        self.account.save()
+        payment = self._approved("100.00")
+        self._make(payment)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.APPROVED)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.balance, Decimal("50.00"))
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("Bank Account balance", content)
+
+    def test_make_reduces_balance_records_account_and_marks_made(self):
+        payment = self._approved("100.00")
+        response = self._make(payment)
+        self.assertRedirects(response, reverse("expenses"))
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.MADE)
+        self.assertEqual(payment.bank_account, self.account)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.balance, Decimal("900.00"))
+
+    def test_available_balance_not_double_counted_after_make(self):
+        payment = self._approved("100.00")
+        self._make(payment)
+        # Bank balance is now 900 and the hold is released, so Available
+        # balance is 900, not 800.
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("900.00", content)
+        self.assertNotIn("800.00", content)
+
+    # --- Sections -----------------------------------------------------
+    def test_partially_paid_expense_appears_under_partially_paid(self):
+        payment = self._approved("100.00")
+        self._make(payment)  # 100 of 250 made, 150 outstanding
+        content = self.client.get(reverse("expenses")).content.decode()
+        partially_index = content.find('id="partially-paid"')
+        office_index = content.find("Office chairs")
+        approved_index = content.find('id="approved"')
+        self.assertNotEqual(partially_index, -1)
+        self.assertLess(approved_index, partially_index)
+        self.assertLess(partially_index, office_index)
+        self.assertIn("150.00", content)  # reduced outstanding
+
+    def test_fully_paid_expense_appears_under_paid(self):
+        payment = self._approved("250.00")
+        self._make(payment)
+        content = self.client.get(reverse("expenses")).content.decode()
+        paid_index = content.find('id="paid"')
+        office_index = content.find("Office chairs")
+        self.assertNotEqual(paid_index, -1)
+        self.assertLess(paid_index, office_index)
+
+    # --- Paid Expense is locked --------------------------------------
+    def test_paid_expense_has_no_pay_button(self):
+        payment = self._approved("250.00")
+        self._make(payment)
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertNotIn(reverse("payment-create", args=[self.expense.pk]), content)
+
+    def test_paid_expense_cannot_be_edited(self):
+        payment = self._approved("250.00")
+        self._make(payment)
+        response = self.client.post(
+            reverse("expense-edit", args=[self.expense.pk]),
+            {"description": "Hacked", "supplier": "Furniture Co",
+             "amount": "999.00", "date": "2026-12-01"},
+        )
+        self.assertRedirects(response, reverse("expenses"))
+        self.expense.refresh_from_db()
+        self.assertEqual(self.expense.description, "Office chairs")
+        self.assertEqual(self.expense.amount, Decimal("250.00"))
+
+    # --- Expense with a Made Payment ---------------------------------
+    def test_expense_with_made_payment_cannot_be_deleted(self):
+        payment = self._approved("100.00")
+        self._make(payment)
+        self.client.post(reverse("expense-delete", args=[self.expense.pk]))
+        self.assertTrue(Expense.objects.filter(pk=self.expense.pk).exists())
+
+    def test_expense_amount_cannot_go_below_made_plus_approved(self):
+        made = self._approved("100.00")
+        self._make(made)  # 100 made, 150 outstanding
+        self._approved("60.00")  # 60 approved -> floor is 160
+        response = self.client.post(
+            reverse("expense-edit", args=[self.expense.pk]),
+            {"description": "Office chairs", "supplier": "Furniture Co",
+             "amount": "150.00", "date": "2026-12-01"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.expense.refresh_from_db()
+        self.assertEqual(self.expense.amount, Decimal("250.00"))
+        # At or above the floor it's allowed.
+        response = self.client.post(
+            reverse("expense-edit", args=[self.expense.pk]),
+            {"description": "Office chairs", "supplier": "Furniture Co",
+             "amount": "160.00", "date": "2026-12-01"},
+        )
+        self.assertRedirects(response, reverse("expenses"))
+        self.expense.refresh_from_db()
+        self.assertEqual(self.expense.amount, Decimal("160.00"))
+
+    # --- Partial payments run one after another ----------------------
+    def test_new_payment_can_be_added_after_previous_is_made(self):
+        made = self._approved("100.00")
+        self._make(made)
+        response = self.client.post(
+            reverse("payment-create", args=[self.expense.pk]), {"amount": "120.00"}
+        )
+        self.assertRedirects(response, reverse("expenses"))
+        self.assertEqual(
+            Payment.objects.filter(expense=self.expense, status=Payment.PENDING).count(),
+            1,
+        )
+
+    def test_approval_after_made_uses_reduced_outstanding(self):
+        made = self._approved("100.00")
+        self._make(made)  # outstanding now 150
+        over = Payment.objects.create(
+            expense=self.expense, amount=Decimal("160.00"), status=Payment.PENDING
+        )
+        self.client.post(reverse("payment-approve", args=[over.pk]))
+        over.refresh_from_db()
+        self.assertEqual(over.status, Payment.PENDING)  # exceeds reduced outstanding
+        over.amount = Decimal("150.00")
+        over.save()
+        self.client.post(reverse("payment-approve", args=[over.pk]))
+        over.refresh_from_db()
+        self.assertEqual(over.status, Payment.APPROVED)
+
+    # --- Made Payment is locked --------------------------------------
+    def test_made_payment_cannot_be_edited(self):
+        payment = self._approved("100.00")
+        self._make(payment)
+        response = self.client.post(
+            reverse("payment-edit", args=[payment.pk]), {"amount": "175.00"}
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.amount, Decimal("100.00"))
+        self.assertNotEqual(response.status_code, 200)
+
+    def test_made_payment_cannot_be_deleted(self):
+        payment = self._approved("100.00")
+        self._make(payment)
+        self.client.post(reverse("payment-delete", args=[payment.pk]))
+        self.assertTrue(Payment.objects.filter(pk=payment.pk).exists())
+
+
 class SeedCommandTests(TestCase):
     def test_seed_creates_demo_company_with_accounts(self):
         call_command("seed", stdout=StringIO())

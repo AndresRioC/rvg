@@ -37,17 +37,29 @@ class Expense(models.Model):
     def __str__(self):
         return f"{self.description} ({self.supplier})"
 
-    def outstanding_amount(self):
-        """The part of the Expense not yet covered by Made Payments.
-
-        Making a Payment arrives in a later ticket; until then nothing is
-        Made, so this equals the Expense amount.
-        """
-        made = self.payments.filter(status=Payment.MADE).aggregate(
+    def made_amount(self):
+        """Total of this Expense's Made Payments."""
+        total = self.payments.filter(status=Payment.MADE).aggregate(
             total=Sum("amount")
         )["total"]
-        made = made if made is not None else Decimal("0.00")
-        return (self.amount - made).quantize(Decimal("0.01"))
+        total = total if total is not None else Decimal("0.00")
+        return total.quantize(Decimal("0.01"))
+
+    def outstanding_amount(self):
+        """The part of the Expense not yet covered by Made Payments."""
+        return (self.amount - self.made_amount()).quantize(Decimal("0.01"))
+
+    def made_payments(self):
+        """This Expense's Made Payments, newest first."""
+        return self.payments.filter(status=Payment.MADE).order_by("-updated_at")
+
+    def has_made_payment(self):
+        """True when any Payment against this Expense has been Made."""
+        return self.payments.filter(status=Payment.MADE).exists()
+
+    def is_paid(self):
+        """True when Made Payments cover the whole Expense amount."""
+        return self.has_made_payment() and self.outstanding_amount() <= Decimal("0.00")
 
     def open_payment(self):
         """The Expense's one open (pending or Approved) Payment, or None.

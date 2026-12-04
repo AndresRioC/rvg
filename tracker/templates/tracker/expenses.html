@@ -48,6 +48,15 @@
           {% if payment %}
             {% if payment.status == "approved" %}
             Approved Payment: {{ payment.amount }}
+            <form method="post" action="{% url 'payment-make' payment.pk %}" style="display:inline">
+              {% csrf_token %}
+              <select name="bank_account">
+                {% for acct in bank_accounts %}
+                <option value="{{ acct.pk }}">{{ acct.name }} ({{ acct.balance }})</option>
+                {% endfor %}
+              </select>
+              <button type="submit">Make</button>
+            </form>
             {% else %}
             Pending Payment: {{ payment.amount }}
             <a href="{% url 'payment-edit' payment.pk %}">Edit Payment</a>
@@ -60,13 +69,18 @@
               <button type="submit">Approve</button>
             </form>
             {% endif %}
-          {% else %}
+          {% elif not expense.is_paid %}
           <a href="{% url 'payment-create' expense.pk %}">Pay</a>
           {% endif %}
+          {% for made in expense.made_payments %}
+          <div>Made Payment: {{ made.amount }} from {{ made.bank_account.name }}</div>
+          {% endfor %}
         </td>
         <td>
+          {% if not expense.is_paid %}
           <a href="{% url 'expense-edit' expense.pk %}">Edit</a>
-          {% if not payment or payment.status != "approved" %}
+          {% endif %}
+          {% if not expense.has_made_payment and not expense.has_approved_payment %}
           <form method="post" action="{% url 'expense-delete' expense.pk %}" style="display:inline">
             {% csrf_token %}
             <button type="submit">Delete</button>

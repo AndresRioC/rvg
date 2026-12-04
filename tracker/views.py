@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
@@ -18,20 +19,22 @@ def home(request):
 def expenses(request):
     owned = Expense.objects.filter(owner=request.user).order_by("-date", "-pk")
     # Sections apply first-wins in the order Paid, Approved, Partially paid,
-    # Pending approval. Making a Payment (Paid / Partially paid) arrives in a
-    # later ticket, so for now an Expense is Approved if it has an Approved
-    # Payment, else Pending approval.
-    pending, approved = [], []
+    # Pending approval.
+    paid, approved, partially, pending = [], [], [], []
     for expense in owned:
-        if expense.has_approved_payment():
+        if expense.is_paid():
+            paid.append(expense)
+        elif expense.has_approved_payment():
             approved.append(expense)
+        elif expense.has_made_payment():
+            partially.append(expense)
         else:
             pending.append(expense)
     sections = [
         ("Pending approval", pending),
         ("Approved", approved),
-        ("Partially paid", []),
-        ("Paid", []),
+        ("Partially paid", partially),
+        ("Paid", paid),
         ("Canceled Payments", []),
     ]
     return render(
@@ -39,6 +42,7 @@ def expenses(request):
         "tracker/expenses.html",
         {
             "sections": sections,
+            "bank_accounts": BankAccount.objects.filter(owner=request.user).order_by("name"),
             "available_balance": available_balance(request.user),
         },
     )
@@ -61,16 +65,21 @@ def expense_create(request):
 @login_required
 def expense_edit(request, pk):
     expense = get_object_or_404(Expense, pk=pk, owner=request.user)
+    if expense.is_paid():
+        messages.error(request, "A Paid Expense can't be edited.")
+        return redirect("expenses")
     if request.method == "POST":
         form = ExpenseForm(request.POST, instance=expense)
         if form.is_valid():
-            # An Approved Payment's amount is held, so the Expense amount
-            # can't drop below it.
-            approved = expense.approved_amount()
-            if form.cleaned_data["amount"] < approved:
+            # Made amounts have left a Bank Account and Approved amounts are
+            # held, so the Expense amount can't drop below their total.
+            floor = (expense.made_amount() + expense.approved_amount()).quantize(
+                Decimal("0.01")
+            )
+            if form.cleaned_data["amount"] < floor:
                 form.add_error(
                     "amount",
-                    f"Amount can't be below the Approved Payment amount ({approved}).",
+                    f"Amount can't be below the Made plus Approved amount ({floor}).",
                 )
             else:
                 form.save()
@@ -84,9 +93,10 @@ def expense_edit(request, pk):
 @require_POST
 def expense_delete(request, pk):
     expense = get_object_or_404(Expense, pk=pk, owner=request.user)
-    if expense.has_approved_payment():
+    if expense.has_approved_payment() or expense.has_made_payment():
         messages.error(
-            request, "This Expense has an Approved Payment and can't be deleted."
+            request,
+            "This Expense has an Approved or Made Payment and can't be deleted.",
         )
         return redirect("expenses")
     expense.delete()
@@ -180,6 +190,35 @@ def payment_approve(request, pk):
         return redirect("expenses")
     payment.status = Payment.APPROVED
     payment.save()
+    return redirect("expenses")
+
+
+@login_required
+@require_POST
+def payment_make(request, pk):
+    payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
+    if payment.status != Payment.APPROVED:
+        messages.error(request, "Only an Approved Payment can be Made.")
+        return redirect("expenses")
+    # The account that pays must be one of the Company's own Bank Accounts.
+    account = get_object_or_404(
+        BankAccount, pk=request.POST.get("bank_account") or 0, owner=request.user
+    )
+    # That one account's balance alone must cover the amount.
+    if account.balance < payment.amount:
+        messages.error(
+            request,
+            "Make refused: the Bank Account balance can't cover the Payment amount.",
+        )
+        return redirect("expenses")
+    # In one transaction: draw down the account, record it, mark the Payment
+    # Made (which releases its hold on the Available balance).
+    with transaction.atomic():
+        account.balance = (account.balance - payment.amount).quantize(Decimal("0.01"))
+        account.save()
+        payment.bank_account = account
+        payment.status = Payment.MADE
+        payment.save()
     return redirect("expenses")
 
 
