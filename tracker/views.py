@@ -1,9 +1,10 @@
+from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
-from tracker.forms import BalanceForm, ExpenseForm
-from tracker.models import BankAccount, Expense, available_balance
+from tracker.forms import BalanceForm, ExpenseForm, PaymentForm
+from tracker.models import BankAccount, Expense, Payment, available_balance
 
 
 @login_required
@@ -64,6 +65,56 @@ def expense_edit(request, pk):
 def expense_delete(request, pk):
     expense = get_object_or_404(Expense, pk=pk, owner=request.user)
     expense.delete()
+    return redirect("expenses")
+
+
+@login_required
+def payment_create(request, expense_pk):
+    expense = get_object_or_404(Expense, pk=expense_pk, owner=request.user)
+    if expense.open_payment() is not None:
+        messages.error(
+            request, "This Expense already has an open Payment."
+        )
+        return redirect("expenses")
+    if request.method == "POST":
+        form = PaymentForm(request.POST)
+        if form.is_valid():
+            payment = form.save(commit=False)
+            payment.expense = expense
+            payment.status = Payment.PENDING
+            payment.save()
+            return redirect("expenses")
+    else:
+        form = PaymentForm()
+    return render(
+        request,
+        "tracker/payment_form.html",
+        {"form": form, "expense": expense, "editing": False},
+    )
+
+
+@login_required
+def payment_edit(request, pk):
+    payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
+    if request.method == "POST":
+        form = PaymentForm(request.POST, instance=payment)
+        if form.is_valid():
+            form.save()
+            return redirect("expenses")
+    else:
+        form = PaymentForm(instance=payment)
+    return render(
+        request,
+        "tracker/payment_form.html",
+        {"form": form, "expense": payment.expense, "editing": True},
+    )
+
+
+@login_required
+@require_POST
+def payment_delete(request, pk):
+    payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
+    payment.delete()
     return redirect("expenses")
 
 

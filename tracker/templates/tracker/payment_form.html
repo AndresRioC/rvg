@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+
+{% block title %}{% if editing %}Edit Payment{% else %}New Payment{% endif %}{% endblock %}
+
+{% block content %}
+<h1>{% if editing %}Edit Payment{% else %}New Payment{% endif %}</h1>
+
+<p>Expense: {{ expense.description }} ({{ expense.supplier }}) &mdash;
+  Outstanding amount: {{ expense.outstanding_amount }}</p>
+
+<form method="post">
+  {% csrf_token %}
+  {{ form.as_p }}
+  <button type="submit">Save</button>
+</form>
+
+<p><a href="{% url 'expenses' %}">Back to Expenses</a></p>
+{% endblock %}

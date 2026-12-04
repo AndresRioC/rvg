@@ -6,7 +6,7 @@ from django.core.management import call_command
 from django.test import TestCase
 from django.urls import reverse
 
-from tracker.models import BankAccount, Expense
+from tracker.models import BankAccount, Expense, Payment
 
 User = get_user_model()
 
@@ -236,6 +236,153 @@ class ExpenseTests(TestCase):
         self.client.logout()
         response = self.client.get(reverse("expenses"))
         self.assertIn(reverse("login"), response["Location"])
+
+
+class PaymentTests(TestCase):
+    def setUp(self):
+        self.company = User.objects.create_user(username="acme", password="pw")
+        self.other = User.objects.create_user(username="other", password="pw")
+        self.client.force_login(self.company)
+        self.expense = Expense.objects.create(
+            owner=self.company,
+            description="Office chairs",
+            supplier="Furniture Co",
+            amount=Decimal("250.00"),
+            date="2026-12-01",
+        )
+
+    def _pay(self, expense, amount="100.00"):
+        return self.client.post(
+            reverse("payment-create", args=[expense.pk]), {"amount": amount}
+        )
+
+    def test_pay_button_appears_on_expense(self):
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn(reverse("payment-create", args=[self.expense.pk]), content)
+
+    def test_pay_adds_pending_payment_shown_under_expense(self):
+        response = self._pay(self.expense, "100.00")
+        self.assertRedirects(response, reverse("expenses"))
+        payment = Payment.objects.get(expense=self.expense)
+        self.assertEqual(payment.status, Payment.PENDING)
+        self.assertEqual(payment.amount, Decimal("100.00"))
+
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("100.00", content)
+        self.assertIn(reverse("payment-edit", args=[payment.pk]), content)
+
+    def test_company_can_edit_pending_payment(self):
+        self._pay(self.expense, "100.00")
+        payment = Payment.objects.get(expense=self.expense)
+        response = self.client.post(
+            reverse("payment-edit", args=[payment.pk]), {"amount": "175.00"}
+        )
+        self.assertRedirects(response, reverse("expenses"))
+        payment.refresh_from_db()
+        self.assertEqual(payment.amount, Decimal("175.00"))
+
+    def test_company_can_delete_pending_payment(self):
+        self._pay(self.expense, "100.00")
+        payment = Payment.objects.get(expense=self.expense)
+        response = self.client.post(reverse("payment-delete", args=[payment.pk]))
+        self.assertRedirects(response, reverse("expenses"))
+        self.assertFalse(Payment.objects.filter(pk=payment.pk).exists())
+
+    def test_payment_delete_accepts_only_post(self):
+        self._pay(self.expense, "100.00")
+        payment = Payment.objects.get(expense=self.expense)
+        response = self.client.get(reverse("payment-delete", args=[payment.pk]))
+        self.assertEqual(response.status_code, 405)
+        self.assertTrue(Payment.objects.filter(pk=payment.pk).exists())
+
+    def test_after_deleting_a_payment_a_new_one_can_be_added(self):
+        self._pay(self.expense, "100.00")
+        payment = Payment.objects.get(expense=self.expense)
+        self.client.post(reverse("payment-delete", args=[payment.pk]))
+        response = self._pay(self.expense, "120.00")
+        self.assertRedirects(response, reverse("expenses"))
+        self.assertEqual(Payment.objects.filter(expense=self.expense).count(), 1)
+
+    def test_adding_payment_with_open_payment_is_refused_with_message(self):
+        self._pay(self.expense, "100.00")
+        response = self._pay(self.expense, "50.00")
+        # Redirect back to Expenses without creating a second Payment.
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, reverse("expenses"))
+        self.assertEqual(Payment.objects.filter(expense=self.expense).count(), 1)
+        # The message is shown on the page the Company lands on.
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("already has an open Payment", content)
+
+    def test_approved_payment_also_blocks_a_new_one(self):
+        # Forward-looking: an Approved Payment counts as open too.
+        Payment.objects.create(
+            expense=self.expense, amount=Decimal("100.00"), status=Payment.APPROVED
+        )
+        response = self._pay(self.expense, "50.00")
+        self.assertRedirects(response, reverse("expenses"))
+        self.assertEqual(Payment.objects.filter(expense=self.expense).count(), 1)
+
+    def test_expense_with_pending_payment_stays_under_pending_approval(self):
+        self._pay(self.expense, "100.00")
+        content = self.client.get(reverse("expenses")).content.decode()
+        pending_index = content.find("Pending approval")
+        approved_index = content.find('id="approved"')
+        self.assertNotEqual(pending_index, -1)
+        # The Expense (and its Payment) render before the Approved section.
+        self.assertLess(pending_index, content.find("Office chairs"))
+        self.assertLess(content.find("Office chairs"), approved_index)
+
+    def test_viewing_other_companys_payment_edit_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("10.00"), date="2026-12-01",
+        )
+        payment = Payment.objects.create(
+            expense=other_expense, amount=Decimal("5.00"), status=Payment.PENDING
+        )
+        self.assertEqual(
+            self.client.get(reverse("payment-edit", args=[payment.pk])).status_code,
+            404,
+        )
+
+    def test_editing_other_companys_payment_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("10.00"), date="2026-12-01",
+        )
+        payment = Payment.objects.create(
+            expense=other_expense, amount=Decimal("5.00"), status=Payment.PENDING
+        )
+        response = self.client.post(
+            reverse("payment-edit", args=[payment.pk]), {"amount": "9.00"}
+        )
+        self.assertEqual(response.status_code, 404)
+        payment.refresh_from_db()
+        self.assertEqual(payment.amount, Decimal("5.00"))
+
+    def test_deleting_other_companys_payment_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("10.00"), date="2026-12-01",
+        )
+        payment = Payment.objects.create(
+            expense=other_expense, amount=Decimal("5.00"), status=Payment.PENDING
+        )
+        response = self.client.post(reverse("payment-delete", args=[payment.pk]))
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(Payment.objects.filter(pk=payment.pk).exists())
+
+    def test_paying_other_companys_expense_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("10.00"), date="2026-12-01",
+        )
+        response = self.client.post(
+            reverse("payment-create", args=[other_expense.pk]), {"amount": "5.00"}
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(Payment.objects.count(), 0)
 
 
 class SeedCommandTests(TestCase):

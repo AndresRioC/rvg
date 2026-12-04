@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.contrib.auth.admin import UserAdmin
 
-from tracker.models import BankAccount, Expense
+from tracker.models import BankAccount, Expense, Payment
 
 User = get_user_model()
 
@@ -32,3 +32,9 @@ class BankAccountAdmin(admin.ModelAdmin):
 class ExpenseAdmin(admin.ModelAdmin):
     list_display = ("description", "supplier", "amount", "date", "owner")
     list_filter = ("owner",)
+
+
+@admin.register(Payment)
+class PaymentAdmin(admin.ModelAdmin):
+    list_display = ("expense", "amount", "status", "bank_account", "created_at")
+    list_filter = ("status",)

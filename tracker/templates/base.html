@@ -17,6 +17,13 @@
       <a href="{% url 'bank-accounts' %}">Bank Accounts</a>
     </nav>
   {% endif %}
+  {% if messages %}
+  <ul class="messages">
+    {% for message in messages %}
+    <li>{{ message }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
   {% block content %}{% endblock %}
 </body>
 </html>

@@ -40,10 +40,65 @@ class Expense(models.Model):
     def outstanding_amount(self):
         """The part of the Expense not yet covered by Made Payments.
 
-        Payments arrive in a later ticket; for now nothing is Made, so the
-        Outstanding amount equals the Expense amount.
+        Making a Payment arrives in a later ticket; until then nothing is
+        Made, so this equals the Expense amount.
         """
-        return self.amount.quantize(Decimal("0.01"))
+        made = self.payments.filter(status=Payment.MADE).aggregate(
+            total=Sum("amount")
+        )["total"]
+        made = made if made is not None else Decimal("0.00")
+        return (self.amount - made).quantize(Decimal("0.01"))
+
+    def open_payment(self):
+        """The Expense's one open (pending or Approved) Payment, or None.
+
+        An Expense has at most one open Payment at a time, so this returns a
+        single Payment rather than a list.
+        """
+        return self.payments.filter(status__in=Payment.OPEN_STATUSES).first()
+
+
+class Payment(models.Model):
+    """Money the Company pays out to settle part or all of one Expense.
+
+    It moves from pending to Approved, then to either Made or Canceled.
+    Approving, Making and Canceling arrive in later tickets; this ticket
+    only creates, edits and deletes a pending Payment.
+    """
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    MADE = "made"
+    CANCELED = "canceled"
+    STATUS_CHOICES = [
+        (PENDING, "Pending"),
+        (APPROVED, "Approved"),
+        (MADE, "Made"),
+        (CANCELED, "Canceled"),
+    ]
+    # "Open" means the Payment still ties up the Expense: pending or Approved.
+    OPEN_STATUSES = (PENDING, APPROVED)
+
+    expense = models.ForeignKey(
+        Expense,
+        on_delete=models.CASCADE,
+        related_name="payments",
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=PENDING)
+    # Filled in only once the Payment is Made (a later ticket).
+    bank_account = models.ForeignKey(
+        BankAccount,
+        on_delete=models.PROTECT,
+        related_name="payments",
+        null=True,
+        blank=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.get_status_display()} Payment of {self.amount}"
 
 
 def available_balance(user):

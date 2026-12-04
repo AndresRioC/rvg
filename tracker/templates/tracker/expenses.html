@@ -31,17 +31,31 @@
         <th>Amount</th>
         <th>Date</th>
         <th>Outstanding amount</th>
+        <th>Pending Payment</th>
         <th>Actions</th>
       </tr>
     </thead>
     <tbody>
       {% for expense in items %}
+      {% with payment=expense.open_payment %}
       <tr>
         <td>{{ expense.description }}</td>
         <td>{{ expense.supplier }}</td>
         <td>{{ expense.amount }}</td>
         <td>{{ expense.date }}</td>
         <td>{{ expense.outstanding_amount }}</td>
+        <td>
+          {% if payment %}
+          Pending Payment: {{ payment.amount }}
+          <a href="{% url 'payment-edit' payment.pk %}">Edit Payment</a>
+          <form method="post" action="{% url 'payment-delete' payment.pk %}" style="display:inline">
+            {% csrf_token %}
+            <button type="submit">Delete Payment</button>
+          </form>
+          {% else %}
+          <a href="{% url 'payment-create' expense.pk %}">Pay</a>
+          {% endif %}
+        </td>
         <td>
           <a href="{% url 'expense-edit' expense.pk %}">Edit</a>
           <form method="post" action="{% url 'expense-delete' expense.pk %}" style="display:inline">
@@ -50,8 +64,9 @@
           </form>
         </td>
       </tr>
+      {% endwith %}
       {% empty %}
-      <tr><td colspan="6">No Expenses.</td></tr>
+      <tr><td colspan="7">No Expenses.</td></tr>
       {% endfor %}
     </tbody>
   </table>
