@@ -36,5 +36,14 @@ class ExpenseAdmin(admin.ModelAdmin):
 
 @admin.register(Payment)
 class PaymentAdmin(admin.ModelAdmin):
+    """Read-only: every Payment change goes through the Payment lifecycle."""
+
     list_display = ("expense", "amount", "status", "bank_account", "created_at")
     list_filter = ("status",)
+    readonly_fields = ("expense", "amount", "status", "bank_account", "created_at", "updated_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

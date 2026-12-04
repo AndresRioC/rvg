@@ -50,13 +50,13 @@
         <th>Amount</th>
         <th>Date</th>
         <th>Outstanding amount</th>
-        <th>Pending Payment</th>
+        <th>Active Payment</th>
         <th>Actions</th>
       </tr>
     </thead>
     <tbody>
       {% for expense in items %}
-      {% with payment=expense.open_payment %}
+      {% with payment=expense.active_payment %}
       <tr>
         <td>{{ expense.description }}</td>
         <td>{{ expense.supplier }}</td>
@@ -65,7 +65,7 @@
         <td>{{ expense.outstanding_amount }}</td>
         <td>
           {% if payment %}
-            {% if payment.status == "approved" %}
+            {% if payment.is_approved %}
             Approved Payment: {{ payment.amount }}
             <form method="post" action="{% url 'payment-make' payment.pk %}" style="display:inline">
               {% csrf_token %}
