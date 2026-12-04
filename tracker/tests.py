@@ -591,6 +591,187 @@ class MakePaymentTests(TestCase):
         self.assertTrue(Payment.objects.filter(pk=payment.pk).exists())
 
 
+class CancelPaymentTests(TestCase):
+    def setUp(self):
+        self.company = User.objects.create_user(username="acme", password="pw")
+        self.other = User.objects.create_user(username="other", password="pw")
+        self.client.force_login(self.company)
+        self.account = BankAccount.objects.create(
+            owner=self.company, name="Checking", account_number="1", balance=Decimal("1000.00")
+        )
+        self.expense = Expense.objects.create(
+            owner=self.company,
+            description="Office chairs",
+            supplier="Furniture Co",
+            amount=Decimal("250.00"),
+            date="2026-12-01",
+        )
+
+    def _approved(self, amount="100.00", expense=None):
+        expense = expense or self.expense
+        return Payment.objects.create(
+            expense=expense, amount=Decimal(amount), status=Payment.APPROVED
+        )
+
+    def _cancel(self, payment):
+        return self.client.post(reverse("payment-cancel", args=[payment.pk]))
+
+    # --- Cancel action basics ----------------------------------------
+    def test_cancel_accepts_only_post(self):
+        payment = self._approved("100.00")
+        response = self.client.get(reverse("payment-cancel", args=[payment.pk]))
+        self.assertEqual(response.status_code, 405)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.APPROVED)
+
+    def test_cancel_moves_approved_to_canceled(self):
+        payment = self._approved("100.00")
+        response = self._cancel(payment)
+        self.assertRedirects(response, reverse("expenses"))
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.CANCELED)
+
+    def test_cancel_refused_on_pending_payment(self):
+        payment = Payment.objects.create(
+            expense=self.expense, amount=Decimal("100.00"), status=Payment.PENDING
+        )
+        self._cancel(payment)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.PENDING)
+
+    def test_cancel_refused_on_made_payment(self):
+        payment = self._approved("100.00")
+        self.client.post(
+            reverse("payment-make", args=[payment.pk]),
+            {"bank_account": self.account.pk},
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.MADE)
+        self._cancel(payment)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.MADE)
+
+    def test_canceling_other_companys_payment_returns_404(self):
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Theirs", supplier="X",
+            amount=Decimal("500.00"), date="2026-12-01",
+        )
+        payment = Payment.objects.create(
+            expense=other_expense, amount=Decimal("5.00"), status=Payment.APPROVED
+        )
+        response = self._cancel(payment)
+        self.assertEqual(response.status_code, 404)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.APPROVED)
+
+    # --- Releasing the hold, leaving Bank Accounts alone -------------
+    def test_cancel_releases_hold_and_leaves_balances_unchanged(self):
+        payment = self._approved("100.00")
+        # Held: Available balance is 900 while Approved.
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("900.00", content)
+        self._cancel(payment)
+        # Released: Available balance rises back to 1000.
+        content = self.client.get(reverse("expenses")).content.decode()
+        self.assertIn("1000.00", content)
+        # No Bank Account balance changed.
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.balance, Decimal("1000.00"))
+
+    # --- Expense returns to its section and takes a new Payment -------
+    def test_expense_returns_to_pending_approval_after_cancel(self):
+        payment = self._approved("100.00")
+        self._cancel(payment)
+        content = self.client.get(reverse("expenses")).content.decode()
+        pending_index = content.find('id="pending-approval"')
+        office_index = content.find("Office chairs")
+        approved_index = content.find('id="approved"')
+        self.assertLess(pending_index, office_index)
+        self.assertLess(office_index, approved_index)
+
+    def test_expense_returns_to_partially_paid_after_cancel_when_made_exists(self):
+        made = self._approved("100.00")
+        self.client.post(
+            reverse("payment-make", args=[made.pk]),
+            {"bank_account": self.account.pk},
+        )  # 100 made, 150 outstanding
+        later = self._approved("50.00")
+        self._cancel(later)
+        content = self.client.get(reverse("expenses")).content.decode()
+        partially_index = content.find('id="partially-paid"')
+        office_index = content.find("Office chairs")
+        self.assertNotEqual(partially_index, -1)
+        self.assertLess(partially_index, office_index)
+
+    def test_new_payment_can_be_added_after_cancel(self):
+        payment = self._approved("100.00")
+        self._cancel(payment)
+        response = self.client.post(
+            reverse("payment-create", args=[self.expense.pk]), {"amount": "120.00"}
+        )
+        self.assertRedirects(response, reverse("expenses"))
+        self.assertEqual(
+            Payment.objects.filter(expense=self.expense, status=Payment.PENDING).count(),
+            1,
+        )
+
+    # --- Canceled Payments tab ---------------------------------------
+    def test_canceled_payments_tab_lists_only_own(self):
+        mine = self._approved("100.00")
+        self._cancel(mine)
+        other_expense = Expense.objects.create(
+            owner=self.other, description="Their secret desks", supplier="X",
+            amount=Decimal("500.00"), date="2026-12-01",
+        )
+        Payment.objects.create(
+            expense=other_expense, amount=Decimal("77.00"), status=Payment.CANCELED
+        )
+        content = self.client.get(reverse("expenses")).content.decode()
+        canceled_index = content.find('id="canceled-payments"')
+        self.assertNotEqual(canceled_index, -1)
+        # My Canceled Payment and its Expense are listed in the tab...
+        canceled_section = content[canceled_index:]
+        self.assertIn("Office chairs", canceled_section)
+        # ...but not the other Company's Canceled Payment, anywhere.
+        self.assertNotIn("Their secret desks", content)
+
+    # --- A Canceled Payment is final ---------------------------------
+    def test_canceled_payment_cannot_be_approved(self):
+        payment = self._approved("100.00")
+        self._cancel(payment)
+        self.client.post(reverse("payment-approve", args=[payment.pk]))
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.CANCELED)
+
+    def test_canceled_payment_cannot_be_made(self):
+        payment = self._approved("100.00")
+        self._cancel(payment)
+        self.client.post(
+            reverse("payment-make", args=[payment.pk]),
+            {"bank_account": self.account.pk},
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.CANCELED)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.balance, Decimal("1000.00"))
+
+    def test_canceled_payment_cannot_be_edited(self):
+        payment = self._approved("100.00")
+        self._cancel(payment)
+        response = self.client.post(
+            reverse("payment-edit", args=[payment.pk]), {"amount": "175.00"}
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.amount, Decimal("100.00"))
+        self.assertNotEqual(response.status_code, 200)
+
+    def test_canceled_payment_cannot_be_deleted(self):
+        payment = self._approved("100.00")
+        self._cancel(payment)
+        self.client.post(reverse("payment-delete", args=[payment.pk]))
+        self.assertTrue(Payment.objects.filter(pk=payment.pk).exists())
+
+
 class SeedCommandTests(TestCase):
     def test_seed_creates_demo_company_with_accounts(self):
         call_command("seed", stdout=StringIO())

@@ -37,11 +37,15 @@ def expenses(request):
         ("Paid", paid),
         ("Canceled Payments", []),
     ]
+    canceled_payments = Payment.objects.filter(
+        expense__owner=request.user, status=Payment.CANCELED
+    ).order_by("-updated_at")
     return render(
         request,
         "tracker/expenses.html",
         {
             "sections": sections,
+            "canceled_payments": canceled_payments,
             "bank_accounts": BankAccount.objects.filter(owner=request.user).order_by("name"),
             "available_balance": available_balance(request.user),
         },
@@ -189,6 +193,21 @@ def payment_approve(request, pk):
         )
         return redirect("expenses")
     payment.status = Payment.APPROVED
+    payment.save()
+    return redirect("expenses")
+
+
+@login_required
+@require_POST
+def payment_cancel(request, pk):
+    payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
+    if payment.status != Payment.APPROVED:
+        messages.error(request, "Only an Approved Payment can be Canceled.")
+        return redirect("expenses")
+    # Canceling only releases the hold (available_balance stops counting a
+    # Canceled Payment); it changes no Bank Account balance. The Expense
+    # stays open and returns to Pending approval or Partially paid.
+    payment.status = Payment.CANCELED
     payment.save()
     return redirect("expenses")
 

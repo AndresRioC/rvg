@@ -90,8 +90,8 @@ class Payment(models.Model):
     """Money the Company pays out to settle part or all of one Expense.
 
     It moves from pending to Approved, then to either Made or Canceled.
-    Approving, Making and Canceling arrive in later tickets; this ticket
-    only creates, edits and deletes a pending Payment.
+    Made and Canceled are terminal. A Canceled Payment releases its hold on
+    the Available balance and leaves every Bank Account balance unchanged.
     """
 
     PENDING = "pending"
