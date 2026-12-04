@@ -2,11 +2,44 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.db import models, transaction
-from django.db.models import Q, Sum
+from django.db.models import Q
 
 
-class PaymentRefused(Exception):
-    """A Payment lifecycle step was refused; the message is shown to the Company."""
+CENT = Decimal("0.01")
+
+
+class Refused(Exception):
+    """A step was refused; the message is shown to the Company."""
+
+
+class PaymentRefused(Refused):
+    """A Payment lifecycle step was refused."""
+
+
+class ExpenseRefused(Refused):
+    """A change to an Expense was refused."""
+
+
+def _passes(check, *args):
+    try:
+        check(*args)
+    except Refused:
+        return False
+    return True
+
+
+def _total(amounts):
+    """Sum of amounts, zero when there are none, rounded to cents."""
+    return sum(amounts, Decimal("0.00")).quantize(CENT)
+
+
+class Section(models.TextChoices):
+    """The section of the main page an Expense sits in, in display order."""
+
+    PENDING_APPROVAL = "pending-approval", "Pending approval"
+    APPROVED = "approved", "Approved"
+    PARTIALLY_PAID = "partially-paid", "Partially paid"
+    PAID = "paid", "Paid"
 
 
 class BankAccount(models.Model):
@@ -41,64 +74,134 @@ class Expense(models.Model):
     def __str__(self):
         return f"{self.description} ({self.supplier})"
 
+    # --- Where it stands --------------------------------------------
+    #
+    # These work from the Expense's Payments loaded once, so a page that
+    # prefetches "payments" runs no query per Expense.
+
+    def _payments(self):
+        return list(self.payments.all())
+
+    def _amount_with_status(self, status):
+        return _total(p.amount for p in self._payments() if p.status == status)
+
     def made_amount(self):
         """Total of this Expense's Made Payments."""
-        total = self.payments.filter(status=Payment.MADE).aggregate(
-            total=Sum("amount")
-        )["total"]
-        total = total if total is not None else Decimal("0.00")
-        return total.quantize(Decimal("0.01"))
+        return self._amount_with_status(Payment.MADE)
+
+    def approved_amount(self):
+        """Total of this Expense's Approved (not yet Made) Payments."""
+        return self._amount_with_status(Payment.APPROVED)
 
     def outstanding_amount(self):
         """The part of the Expense not yet covered by Made Payments."""
-        return (self.amount - self.made_amount()).quantize(Decimal("0.01"))
+        return (self.amount - self.made_amount()).quantize(CENT)
+
+    def minimum_amount(self):
+        """The lowest amount the Expense can be changed to: Made plus Approved."""
+        return (self.made_amount() + self.approved_amount()).quantize(CENT)
 
     def made_payments(self):
         """This Expense's Made Payments, newest first."""
-        return self.payments.filter(status=Payment.MADE).order_by("-updated_at")
-
-    def has_made_payment(self):
-        """True when any Payment against this Expense has been Made."""
-        return self.payments.filter(status=Payment.MADE).exists()
-
-    def is_paid(self):
-        """True when Made Payments cover the whole Expense amount."""
-        return self.has_made_payment() and self.outstanding_amount() <= Decimal("0.00")
+        made = [p for p in self._payments() if p.status == Payment.MADE]
+        return sorted(made, key=lambda p: p.updated_at, reverse=True)
 
     def active_payment(self):
         """The Expense's Active Payment (pending or Approved), or None."""
-        return self.payments.filter(status__in=Payment.ACTIVE_STATUSES).first()
+        return next(
+            (p for p in self._payments() if p.status in Payment.ACTIVE_STATUSES), None
+        )
+
+    def is_paid(self):
+        """True when Made Payments cover the whole Expense amount."""
+        return self.made_amount() >= self.amount
+
+    def section(self):
+        """The section the Expense sits in; the first that applies wins."""
+        if self.is_paid():
+            return Section.PAID
+        if any(p.status == Payment.APPROVED for p in self._payments()):
+            return Section.APPROVED
+        if self.made_amount() > Decimal("0"):
+            return Section.PARTIALLY_PAID
+        return Section.PENDING_APPROVAL
+
+    # --- What may be done to it --------------------------------------
+    #
+    # Each check_* raises the refusal its action would; each can_* asks the
+    # same check, so every rule is written once.
+
+    def check_change(self, amount=None):
+        if self.is_paid():
+            raise ExpenseRefused("A Paid Expense can't be edited.")
+        if amount is not None:
+            if amount <= Decimal("0"):
+                raise ExpenseRefused("Amount must be greater than zero.")
+            minimum = self.minimum_amount()
+            if amount < minimum:
+                raise ExpenseRefused(
+                    f"Amount can't be below the Made plus Approved amount ({minimum})."
+                )
+
+    def can_change(self):
+        return _passes(self.check_change)
+
+    def check_discard(self):
+        if any(p.status != Payment.PENDING for p in self._payments()):
+            raise ExpenseRefused(
+                "This Expense has a Made, Approved or Canceled Payment and can't be deleted."
+            )
+
+    def can_discard(self):
+        return _passes(self.check_discard)
+
+    def check_take_payment(self, amount=None):
+        if self.active_payment() is not None:
+            raise PaymentRefused("This Expense already has an Active Payment.")
+        if self.is_paid():
+            raise PaymentRefused("A Paid Expense can't take a new Payment.")
+        if amount is not None:
+            _refuse_unless_above_zero(amount)
+
+    def can_take_payment(self):
+        return _passes(self.check_take_payment)
+
+    # --- Actions -----------------------------------------------------
+    #
+    # Each locks the Expense row, checks the reloaded copy and raises the
+    # refusal on failure.
+
+    def change(self, description, supplier, amount, date):
+        """Change the Expense's details."""
+        with transaction.atomic():
+            expense = self._locked()
+            expense.check_change(amount)
+            expense.description = description
+            expense.supplier = supplier
+            expense.amount = amount
+            expense.date = date
+            expense.save()
+            for field in ("description", "supplier", "amount", "date"):
+                setattr(self, field, getattr(expense, field))
+
+    def discard(self):
+        """Delete the Expense, along with its pending Payments."""
+        with transaction.atomic():
+            expense = self._locked()
+            expense.check_discard()
+            expense.delete()
 
     def add_payment(self, amount):
-        """Create a pending Payment against this Expense.
-
-        Refused when the Expense already has an Active Payment, when it is
-        Paid, or when the amount is 0 or less.
-        """
+        """Create a pending Payment against this Expense."""
         with transaction.atomic():
-            # Lock the Expense so two requests can't both pass the
-            # Active Payment check; the database constraint backs this up.
-            expense = Expense.objects.select_for_update().get(pk=self.pk)
-            if expense.active_payment() is not None:
-                raise PaymentRefused("This Expense already has an Active Payment.")
-            if expense.is_paid():
-                raise PaymentRefused("A Paid Expense can't take a new Payment.")
-            _refuse_unless_above_zero(amount)
+            expense = self._locked()
+            expense.check_take_payment(amount)
             return Payment.objects.create(
                 expense=expense, amount=amount, status=Payment.PENDING
             )
 
-    def approved_amount(self):
-        """Total of this Expense's Approved (not yet Made) Payments."""
-        total = self.payments.filter(status=Payment.APPROVED).aggregate(
-            total=Sum("amount")
-        )["total"]
-        total = total if total is not None else Decimal("0.00")
-        return total.quantize(Decimal("0.01"))
-
-    def has_approved_payment(self):
-        """True when an Approved Payment holds against this Expense."""
-        return self.payments.filter(status=Payment.APPROVED).exists()
+    def _locked(self):
+        return Expense.objects.select_for_update().get(pk=self.pk)
 
 
 class Payment(models.Model):
@@ -161,18 +264,23 @@ class Payment(models.Model):
 
     # --- Lifecycle ----------------------------------------------------
     #
-    # Each step runs in one transaction: it locks the rows it depends on,
+    # Each step runs in one transaction: it locks the rows it depends on
+    # (always Bank Accounts, then the Expense, then the Payment),
     # reloads this Payment, checks the reloaded copy (never the caller's
     # possibly stale object), writes, then brings the caller's object up to
     # date. Every refusal raises PaymentRefused.
+
+    def check_change_amount(self, amount=None):
+        if not self.is_pending:
+            raise PaymentRefused("Only a pending Payment can be edited.")
+        if amount is not None:
+            _refuse_unless_above_zero(amount)
 
     def change_amount(self, amount):
         """Change a pending Payment's amount."""
         with transaction.atomic():
             payment = self._locked()
-            if not payment.is_pending:
-                raise PaymentRefused("Only a pending Payment can be edited.")
-            _refuse_unless_above_zero(amount)
+            payment.check_change_amount(amount)
             payment.amount = amount
             payment.save()
             self._sync_from(payment)
@@ -190,6 +298,7 @@ class Payment(models.Model):
         with transaction.atomic():
             company = self.expense.owner
             _lock_bank_accounts(company)
+            self.expense._locked()
             payment = self._locked()
             if not payment.is_pending:
                 raise PaymentRefused("Only a pending Payment can be approved.")
@@ -215,6 +324,7 @@ class Payment(models.Model):
         with transaction.atomic():
             company = self.expense.owner
             accounts = _lock_bank_accounts(company)
+            self.expense._locked()
             payment = self._locked()
             if not payment.is_approved:
                 raise PaymentRefused("Only an Approved Payment can be Made.")
@@ -238,6 +348,7 @@ class Payment(models.Model):
     def cancel(self):
         """Cancel an Approved Payment, releasing its hold; no Bank Account changes."""
         with transaction.atomic():
+            self.expense._locked()
             payment = self._locked()
             if not payment.is_approved:
                 raise PaymentRefused("Only an Approved Payment can be Canceled.")
@@ -275,10 +386,8 @@ def available_balance(company):
     Payments not yet Made (their amounts are held). May go negative, which
     is shown as a shortfall.
     """
-    total = BankAccount.objects.filter(owner=company).aggregate(total=Sum("balance"))["total"]
-    total = total if total is not None else Decimal("0.00")
+    balances = BankAccount.objects.filter(owner=company).values_list("balance", flat=True)
     held = Payment.objects.filter(
         expense__owner=company, status=Payment.APPROVED
-    ).aggregate(total=Sum("amount"))["total"]
-    held = held if held is not None else Decimal("0.00")
-    return (total - held).quantize(Decimal("0.01"))
+    ).values_list("amount", flat=True)
+    return (_total(balances) - _total(held)).quantize(CENT)
