@@ -29,12 +29,7 @@ class ExpenseForm(forms.ModelForm):
 
 
 class PaymentForm(forms.ModelForm):
-    """Create or edit a pending Payment's amount.
-
-    The approval checks (amount above zero, within the Outstanding amount and
-    the Available balance) live with the Approve action in a later ticket, so
-    this form only captures the amount.
-    """
+    """Captures a Payment's amount; the Payment lifecycle checks it."""
 
     class Meta:
         model = Payment

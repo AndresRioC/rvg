@@ -13,8 +13,12 @@ A cost the **Company** has incurred, such as a supplier invoice or a purchase.
 _Avoid_: Bill, cost, charge
 
 **Payment**:
-Money the **Company** pays out to settle part or all of one **Expense**. It moves from pending to **Approved**, then to either **Made** or **Canceled**. An **Expense** has at most one **Payment** that is pending or **Approved** at a time.
+Money the **Company** pays out to settle part or all of one **Expense**. It moves from pending to **Approved**, then to either **Made** or **Canceled**. An **Expense** has at most one **Active Payment** at a time.
 _Avoid_: Transaction, installment, settlement
+
+**Active Payment**:
+A **Payment** that is pending or **Approved**; an **Expense** has at most one.
+_Avoid_: Open payment, current payment, in-flight payment
 
 **Approved**:
 Said of a **Payment** that passed every check and waits to be **Made**; its amount is held against the **Available balance**.

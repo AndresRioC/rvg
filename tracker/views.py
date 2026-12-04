@@ -2,12 +2,17 @@ from decimal import Decimal
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
 from tracker.forms import BalanceForm, ExpenseForm, PaymentForm
-from tracker.models import BankAccount, Expense, Payment, available_balance
+from tracker.models import (
+    BankAccount,
+    Expense,
+    Payment,
+    PaymentRefused,
+    available_balance,
+)
 
 
 @login_required
@@ -107,21 +112,21 @@ def expense_delete(request, pk):
     return redirect("expenses")
 
 
+def _refused(request, refusal):
+    messages.error(request, str(refusal))
+    return redirect("expenses")
+
+
 @login_required
 def payment_create(request, expense_pk):
     expense = get_object_or_404(Expense, pk=expense_pk, owner=request.user)
-    if expense.open_payment() is not None:
-        messages.error(
-            request, "This Expense already has an open Payment."
-        )
-        return redirect("expenses")
     if request.method == "POST":
         form = PaymentForm(request.POST)
         if form.is_valid():
-            payment = form.save(commit=False)
-            payment.expense = expense
-            payment.status = Payment.PENDING
-            payment.save()
+            try:
+                expense.add_payment(form.cleaned_data["amount"])
+            except PaymentRefused as refusal:
+                return _refused(request, refusal)
             return redirect("expenses")
     else:
         form = PaymentForm()
@@ -135,15 +140,13 @@ def payment_create(request, expense_pk):
 @login_required
 def payment_edit(request, pk):
     payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
-    if payment.status != Payment.PENDING:
-        messages.error(
-            request, "Only a pending Payment can be edited."
-        )
-        return redirect("expenses")
     if request.method == "POST":
-        form = PaymentForm(request.POST, instance=payment)
+        form = PaymentForm(request.POST)
         if form.is_valid():
-            form.save()
+            try:
+                payment.change_amount(form.cleaned_data["amount"])
+            except PaymentRefused as refusal:
+                return _refused(request, refusal)
             return redirect("expenses")
     else:
         form = PaymentForm(instance=payment)
@@ -158,12 +161,10 @@ def payment_edit(request, pk):
 @require_POST
 def payment_delete(request, pk):
     payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
-    if payment.status != Payment.PENDING:
-        messages.error(
-            request, "Only a pending Payment can be deleted."
-        )
-        return redirect("expenses")
-    payment.delete()
+    try:
+        payment.discard()
+    except PaymentRefused as refusal:
+        return _refused(request, refusal)
     return redirect("expenses")
 
 
@@ -171,29 +172,10 @@ def payment_delete(request, pk):
 @require_POST
 def payment_approve(request, pk):
     payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
-    if payment.status != Payment.PENDING:
-        messages.error(request, "Only a pending Payment can be approved.")
-        return redirect("expenses")
-    # Three checks, each failing on its own with a message naming the check.
-    if payment.amount <= Decimal("0"):
-        messages.error(
-            request, "Approval refused: the Payment amount must be greater than zero."
-        )
-        return redirect("expenses")
-    if payment.amount > payment.expense.outstanding_amount():
-        messages.error(
-            request,
-            "Approval refused: the Payment amount exceeds the Expense's Outstanding amount.",
-        )
-        return redirect("expenses")
-    if payment.amount > available_balance(request.user):
-        messages.error(
-            request,
-            "Approval refused: the Payment amount exceeds the Available balance.",
-        )
-        return redirect("expenses")
-    payment.status = Payment.APPROVED
-    payment.save()
+    try:
+        payment.approve()
+    except PaymentRefused as refusal:
+        return _refused(request, refusal)
     return redirect("expenses")
 
 
@@ -201,14 +183,10 @@ def payment_approve(request, pk):
 @require_POST
 def payment_cancel(request, pk):
     payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
-    if payment.status != Payment.APPROVED:
-        messages.error(request, "Only an Approved Payment can be Canceled.")
-        return redirect("expenses")
-    # Canceling only releases the hold (available_balance stops counting a
-    # Canceled Payment); it changes no Bank Account balance. The Expense
-    # stays open and returns to Pending approval or Partially paid.
-    payment.status = Payment.CANCELED
-    payment.save()
+    try:
+        payment.cancel()
+    except PaymentRefused as refusal:
+        return _refused(request, refusal)
     return redirect("expenses")
 
 
@@ -216,28 +194,15 @@ def payment_cancel(request, pk):
 @require_POST
 def payment_make(request, pk):
     payment = get_object_or_404(Payment, pk=pk, expense__owner=request.user)
-    if payment.status != Payment.APPROVED:
-        messages.error(request, "Only an Approved Payment can be Made.")
+    account_pk = request.POST.get("bank_account")
+    if not account_pk:
+        messages.error(request, "Choose a Bank Account to make this Payment.")
         return redirect("expenses")
-    # The account that pays must be one of the Company's own Bank Accounts.
-    account = get_object_or_404(
-        BankAccount, pk=request.POST.get("bank_account") or 0, owner=request.user
-    )
-    # That one account's balance alone must cover the amount.
-    if account.balance < payment.amount:
-        messages.error(
-            request,
-            "Make refused: the Bank Account balance can't cover the Payment amount.",
-        )
-        return redirect("expenses")
-    # In one transaction: draw down the account, record it, mark the Payment
-    # Made (which releases its hold on the Available balance).
-    with transaction.atomic():
-        account.balance = (account.balance - payment.amount).quantize(Decimal("0.01"))
-        account.save()
-        payment.bank_account = account
-        payment.status = Payment.MADE
-        payment.save()
+    account = get_object_or_404(BankAccount, pk=account_pk, owner=request.user)
+    try:
+        payment.make(account)
+    except PaymentRefused as refusal:
+        return _refused(request, refusal)
     return redirect("expenses")
 
 

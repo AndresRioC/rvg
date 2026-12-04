@@ -77,6 +77,9 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db.sqlite3',
+        # Take the write lock when a transaction starts, so Payment lifecycle
+        # steps run one at a time (SQLite ignores select_for_update).
+        'OPTIONS': {'transaction_mode': 'IMMEDIATE'},
     }
 }
 
